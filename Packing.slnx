@@ -1,5 +1,6 @@
 <Solution>
   <Project Path="PackingApp/PackingApp.csproj" />
+  <Project Path="PackingAppTests/PackingAppTests.csproj" />
   <Project Path="PackingLib/PackingLib.csproj" />
   <Project Path="PackingService/PackingService.csproj" />
   <Project Path="PackingServiceTests/PackingServiceTests.csproj" />

@@ -88,7 +88,7 @@ public class GeneticOperations
         }
     }
 
-    private int CalculateArea(Individual individual)
+    public int CalculateArea(Individual individual)
     {
         GetBounds(individual, out int minX, out int minY, out int maxX, out int maxY);
         return (maxX - minX) * (maxY - minY);

@@ -17,48 +17,62 @@ public class NoServicesException : Exception
 
 public class DistributedAlgorithm
 {
-    private static readonly HttpClient client = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
+    private static readonly HttpClient sharedClient = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
 
+    private readonly HttpClient client;
     private readonly GeneticOperations operations;
-    private readonly int populationSize;
-    private readonly double mutationProbability;
+    private readonly OptimizationParameters parameters;
     private readonly List<ServiceInfo> services;
-    private Individual[] population = new Individual[0];
+    private OptimizationState? state;
 
     public int[] Sizes => operations.Sizes;
-    public int Generation { get; private set; }
-    public Individual Best => population[0];
+    public int Generation => state?.Generation ?? 0;
+    public Individual Best => state!.Population[0];
 
     public DistributedAlgorithm(int count1, int count2, int count3, int populationSize, double mutationProbability, List<ServiceInfo> services)
+        : this(new OptimizationParameters(count1, count2, count3, populationSize, mutationProbability), services)
     {
-        this.populationSize = populationSize;
-        this.mutationProbability = mutationProbability;
-        this.services = services;
-
-        operations = new GeneticOperations(GeneticOperations.CreateSizes(count1, count2, count3));
     }
+
+    internal DistributedAlgorithm(OptimizationParameters parameters, List<ServiceInfo> services, HttpClient? client = null)
+    {
+        this.parameters = parameters;
+        this.services = services;
+        this.client = client ?? sharedClient;
+
+        operations = new GeneticOperations(GeneticOperations.CreateSizes(parameters.Count1, parameters.Count2, parameters.Count3));
+    }
+
+    internal DistributedAlgorithm(OptimizationState state, List<ServiceInfo> services, HttpClient? client = null)
+        : this(state.Parameters, services, client)
+    {
+        this.state = state;
+    }
+
+    internal OptimizationState? CaptureState() => state;
 
     public async Task CreatePopulationAsync()
     {
-        List<Individual> individuals = await RequestIndividualsAsync(null, populationSize);
+        List<Individual> individuals = await RequestIndividualsAsync(null, parameters.PopulationSize);
 
-        population = individuals.ToArray();
-        SortPopulation();
+        SetPopulation(individuals.ToArray(), 0);
     }
 
     public async Task NextGenerationAsync()
     {
+        OptimizationState current = state ?? throw new InvalidOperationException("Популяция ещё не создана");
+        Individual[] population = current.Population;
         int half = population.Length / 2;
 
         Individual[] parents = new Individual[half];
         Array.Copy(population, parents, half);
 
         List<Individual> children = await RequestIndividualsAsync(parents, population.Length - half);
-        for (int i = 0; i < children.Count; i++)
-            population[half + i] = children[i];
+        Individual[] nextPopulation = new Individual[population.Length];
+        parents.CopyTo(nextPopulation, 0);
+        children.CopyTo(nextPopulation, half);
 
-        SortPopulation();
-        Generation++;
+        SetPopulation(nextPopulation, current.Generation + 1);
     }
 
     public void GetBounds(Individual individual, out int minX, out int minY, out int maxX, out int maxY)
@@ -66,9 +80,11 @@ public class DistributedAlgorithm
         operations.GetBounds(individual, out minX, out minY, out maxX, out maxY);
     }
 
-    private void SortPopulation()
+    private void SetPopulation(Individual[] population, int generation)
     {
         Array.Sort(population, (a, b) => a.Area.CompareTo(b.Area));
+        // Previously displayed generations can still be saved while optimization continues.
+        state = new OptimizationState(parameters, generation, population);
     }
 
     private async Task<List<Individual>> RequestIndividualsAsync(Individual[]? parents, int needed)
@@ -125,7 +141,7 @@ public class DistributedAlgorithm
         {
             Sizes = Sizes,
             Parents = parents,
-            MutationProbability = mutationProbability,
+            MutationProbability = parameters.MutationProbability,
             Count = count
         };
         return PostAsync(service, "/children", JsonContent.Create(request), count);

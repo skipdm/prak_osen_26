@@ -1,12 +1,17 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Net;
+using System.Threading;
 using System.Threading.Tasks;
 using Avalonia.Controls;
-using Avalonia.Controls.Shapes;
 using Avalonia.Interactivity;
 using Avalonia.Media;
+using Microsoft.Data.Sqlite;
+using Microsoft.EntityFrameworkCore;
+using PackingApp.Storage;
 using PackingLib;
+using Rectangle = Avalonia.Controls.Shapes.Rectangle;
 
 namespace PackingApp;
 
@@ -15,20 +20,32 @@ public partial class MainWindow : Window
     private const int GenerationsPerUpdate = 10;
 
     private readonly List<ServiceInfo> services = new List<ServiceInfo>();
+    private readonly SavedTaskStore savedTasks = new SavedTaskStore(Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PackingApp", "tasks.db"));
 
     private DistributedAlgorithm? algorithm;
-    private Individual? best;
-    private bool isRunning;
+    private OptimizationState? displayedState;
+    private CancellationTokenSource? search;
+    private bool isUsingDatabase;
 
     public MainWindow()
     {
         InitializeComponent();
 
         FieldCanvas.SizeChanged += (sender, e) => DrawBest();
-        Closing += (sender, e) => isRunning = false;
+        Closing += (sender, e) => search?.Cancel();
 
         services.Add(new ServiceInfo("127.0.0.1:5000"));
         ShowServices();
+    }
+
+    private async void Window_Opened(object? sender, EventArgs e)
+    {
+        await RunDatabaseOperationAsync(async () =>
+        {
+            await RefreshSavedTasksAsync(null);
+            DatabaseText.Text = "";
+        });
     }
 
     private async void StartButton_Click(object? sender, RoutedEventArgs e)
@@ -45,6 +62,21 @@ public partial class MainWindow : Window
             return;
         }
 
+        OptimizationParameters parameters = new OptimizationParameters(count1, count2, count3, populationSize, mutationProbability);
+        await RunSearchAsync(new DistributedAlgorithm(parameters, services), parameters);
+    }
+
+    private async void ContinueButton_Click(object? sender, RoutedEventArgs e)
+    {
+        if (algorithm != null && displayedState != null)
+        {
+            ApplyParameters(displayedState.Parameters);
+            await RunSearchAsync(algorithm);
+        }
+    }
+
+    private async Task RunSearchAsync(DistributedAlgorithm ga, OptimizationParameters? newParameters = null)
+    {
         if (services.Count == 0)
         {
             StatusText.Text = "Добавьте хотя бы один вычислительный сервис";
@@ -58,33 +90,30 @@ public partial class MainWindow : Window
         }
         ShowServices();
 
-        algorithm = null;
-        best = null;
-        GenerationText.Text = "";
-        AreaText.Text = "";
-        DrawBest();
-
-        SetControlsEnabled(false);
+        using CancellationTokenSource cancellation = new CancellationTokenSource();
+        search = cancellation;
         StatusText.Text = "Идёт поиск...";
-        TotalText.Text = "Сумма площадей квадратов: " + (count1 + 4 * count2 + 9 * count3);
-        isRunning = true;
-
-        DistributedAlgorithm ga = new DistributedAlgorithm(count1, count2, count3, populationSize, mutationProbability, services);
 
         try
         {
-            await Task.Run(() => ga.CreatePopulationAsync());
-            algorithm = ga;
-            ShowBest();
+            if (newParameters != null)
+            {
+                algorithm = null;
+                UpdateTotalArea(newParameters);
+                ShowAlgorithmState();
+                await Task.Run(ga.CreatePopulationAsync);
+                algorithm = ga;
+            }
+            ShowAlgorithmState();
 
-            while (isRunning)
+            while (!cancellation.IsCancellationRequested)
             {
                 await Task.Run(async () =>
                 {
-                    for (int i = 0; i < GenerationsPerUpdate; i++)
+                    for (int i = 0; i < GenerationsPerUpdate && !cancellation.IsCancellationRequested; i++)
                         await ga.NextGenerationAsync();
                 });
-                ShowBest();
+                ShowAlgorithmState();
                 ShowServices();
             }
 
@@ -92,21 +121,99 @@ public partial class MainWindow : Window
         }
         catch (NoServicesException)
         {
-            ShowBest();
+            ShowAlgorithmState();
             if (algorithm == null)
                 StatusText.Text = "Поиск не начат: нет доступных вычислительных сервисов";
             else
                 StatusText.Text = "Поиск прерван: нет доступных вычислительных сервисов. Показано лучшее найденное решение";
         }
-
-        isRunning = false;
-        ShowServices();
-        SetControlsEnabled(true);
+        finally
+        {
+            search = null;
+            ShowServices();
+            UpdateControls();
+        }
     }
 
     private void StopButton_Click(object? sender, RoutedEventArgs e)
     {
-        isRunning = false;
+        search?.Cancel();
+        StatusText.Text = "Остановка после текущего поколения...";
+        UpdateControls();
+    }
+
+    private async void SaveTaskButton_Click(object? sender, RoutedEventArgs e)
+    {
+        if (displayedState is not OptimizationState state)
+            return;
+
+        string name = (TaskNameBox.Text ?? "").Trim();
+        if (name.Length == 0)
+        {
+            DatabaseText.Text = "Введите имя задачи";
+            return;
+        }
+
+        await RunDatabaseOperationAsync(async () =>
+        {
+            if (!await Task.Run(() => savedTasks.TrySave(name, state)))
+            {
+                DatabaseText.Text = "Задача с таким именем уже существует";
+                return;
+            }
+
+            TaskNameBox.Clear();
+            DatabaseText.Text = $"Сохранено поколение {state.Generation}";
+            await RefreshSavedTasksAsync(name);
+        });
+    }
+
+    private async void LoadTaskButton_Click(object? sender, RoutedEventArgs e)
+    {
+        if (SavedTasksList.SelectedItem is not string name)
+            return;
+
+        await RunDatabaseOperationAsync(async () =>
+        {
+            OptimizationState state = await Task.Run(() => savedTasks.Load(name));
+            algorithm = new DistributedAlgorithm(state, services);
+            ApplyParameters(state.Parameters);
+            ShowAlgorithmState();
+            StatusText.Text = "Задача загружена. Нажмите «Продолжить», чтобы возобновить поиск";
+            DatabaseText.Text = $"Загружено поколение {state.Generation}";
+        });
+    }
+
+    private void SavedTasksList_SelectionChanged(object? sender, SelectionChangedEventArgs e)
+    {
+        UpdateControls();
+    }
+
+    private async Task RefreshSavedTasksAsync(string? selectedName)
+    {
+        SavedTasksList.ItemsSource = await Task.Run(savedTasks.ListNames);
+        SavedTasksList.SelectedItem = selectedName;
+    }
+
+    private async Task RunDatabaseOperationAsync(Func<Task> operation)
+    {
+        isUsingDatabase = true;
+        DatabaseText.Text = "Работа с базой данных...";
+        UpdateControls();
+
+        try
+        {
+            await operation();
+        }
+        catch (Exception e) when (e is SqliteException or DbUpdateException or IOException or UnauthorizedAccessException or InvalidDataException)
+        {
+            DatabaseText.Text = "Ошибка базы данных: " + e.GetBaseException().Message;
+        }
+        finally
+        {
+            isUsingDatabase = false;
+            UpdateControls();
+        }
     }
 
     private void AddServiceButton_Click(object? sender, RoutedEventArgs e)
@@ -153,12 +260,21 @@ public partial class MainWindow : Window
         ShowServices();
     }
 
-    private void SetControlsEnabled(bool enabled)
+    private void UpdateControls()
     {
-        StartButton.IsEnabled = enabled;
-        StopButton.IsEnabled = !enabled;
-        AddServiceButton.IsEnabled = enabled;
-        RemoveServiceButton.IsEnabled = enabled;
+        bool isRunning = search != null;
+        StartButton.IsEnabled = !isRunning && !isUsingDatabase;
+        StopButton.IsEnabled = search is { IsCancellationRequested: false };
+        ContinueButton.IsEnabled = StartButton.IsEnabled && displayedState != null;
+        Count1Box.IsEnabled = StartButton.IsEnabled;
+        Count2Box.IsEnabled = StartButton.IsEnabled;
+        Count3Box.IsEnabled = StartButton.IsEnabled;
+        PopulationBox.IsEnabled = StartButton.IsEnabled;
+        MutationBox.IsEnabled = StartButton.IsEnabled;
+        AddServiceButton.IsEnabled = !isRunning;
+        RemoveServiceButton.IsEnabled = !isRunning;
+        SaveTaskButton.IsEnabled = !isUsingDatabase && displayedState != null;
+        LoadTaskButton.IsEnabled = !isRunning && !isUsingDatabase && SavedTasksList.SelectedItem is string;
     }
 
     private void ShowServices()
@@ -183,25 +299,48 @@ public partial class MainWindow : Window
         ServicesText.Text = errors;
     }
 
-    private void ShowBest()
+    private void UpdateTotalArea(OptimizationParameters parameters)
     {
-        if (algorithm == null)
-            return;
+        TotalText.Text = "Сумма площадей квадратов: " + (parameters.Count1 + 4 * parameters.Count2 + 9 * parameters.Count3);
+    }
 
-        best = algorithm.Best;
-        algorithm.GetBounds(best, out int minX, out int minY, out int maxX, out int maxY);
+    private void ApplyParameters(OptimizationParameters parameters)
+    {
+        Count1Box.Value = parameters.Count1;
+        Count2Box.Value = parameters.Count2;
+        Count3Box.Value = parameters.Count3;
+        PopulationBox.Value = parameters.PopulationSize;
+        MutationBox.Value = (decimal)parameters.MutationProbability;
+        UpdateTotalArea(parameters);
+    }
 
-        GenerationText.Text = "Поколение: " + algorithm.Generation;
-        AreaText.Text = "Площадь: " + best.Area + " (" + (maxX - minX) + " × " + (maxY - minY) + ")";
+    private void ShowAlgorithmState()
+    {
+        displayedState = algorithm?.CaptureState();
+        if (algorithm != null && displayedState != null)
+        {
+            Individual best = displayedState.Population[0];
+            algorithm.GetBounds(best, out int minX, out int minY, out int maxX, out int maxY);
+
+            GenerationText.Text = "Поколение: " + displayedState.Generation;
+            AreaText.Text = "Площадь: " + best.Area + " (" + (maxX - minX) + " × " + (maxY - minY) + ")";
+        }
+        else
+        {
+            GenerationText.Text = "";
+            AreaText.Text = "";
+        }
         DrawBest();
+        UpdateControls();
     }
 
     private void DrawBest()
     {
         FieldCanvas.Children.Clear();
-        if (algorithm == null || best == null)
+        if (algorithm == null || displayedState == null)
             return;
 
+        Individual best = displayedState.Population[0];
         int[] sizes = algorithm.Sizes;
         algorithm.GetBounds(best, out int minX, out int minY, out int maxX, out int maxY);
         int width = maxX - minX;
